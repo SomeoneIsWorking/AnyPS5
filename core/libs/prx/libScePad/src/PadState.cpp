@@ -60,6 +60,16 @@ namespace {
         unsigned reads = 0;
         unsigned readStates = 0;
         float peakGyro = 0.0f;
+        int maxAsked = 0;
+        std::size_t maxQueued = 0;
+        unsigned returned = 0;
+
+        void Drain(int asked, std::size_t queued, int count) {
+            if (!enabled) return;
+            maxAsked = std::max(maxAsked, asked);
+            maxQueued = std::max(maxQueued, queued);
+            returned += static_cast<unsigned>(count);
+        }
 
         void Record(std::uint64_t now, bool viaReadState, const PadData& data, const PadSlot& slot,
                     const Pad::InputCommandFile::Input& injected) {
@@ -71,9 +81,9 @@ namespace {
             if (windowStart == 0) windowStart = now;
             if (now - windowStart < 1000000) return;
             std::fprintf(stderr,
-                         "[pad] 1s: Read %u ReadState %u motion %d tilt %d(%u,%u) buttons 0x%x "
+                         "[pad] 1s: Read %u (asked up to %d, %u states returned, queue up to %zu) ReadState %u motion %d tilt %d(%u,%u) buttons 0x%x "
                          "orient (%.3f %.3f %.3f %.3f) gyro (%.3f %.3f %.3f) peak %.2f rad/s accel (%.3f %.3f %.3f)\n",
-                         reads, readStates, slot.output.motionEnabled ? 1 : 0, injected.hasTilt ? 1 : 0,
+                         reads, maxAsked, returned, maxQueued, readStates, slot.output.motionEnabled ? 1 : 0, injected.hasTilt ? 1 : 0,
                          injected.tilt[0], injected.tilt[1], data.buttons, data.orientation_w,
                          data.orientation_x, data.orientation_y, data.orientation_z,
                          data.angular_velocity_x, data.angular_velocity_y, data.angular_velocity_z, peakGyro,
@@ -81,6 +91,9 @@ namespace {
             windowStart = now;
             reads = readStates = 0;
             peakGyro = 0.0f;
+            maxAsked = 0;
+            maxQueued = 0;
+            returned = 0;
         }
     };
     PadTrace trace;
@@ -391,6 +404,7 @@ int Pad::Read(PadData* data, int num, int port) {
     slot.pressedSinceRead = 0;
     const std::uint64_t now = sceKernelGetProcessTime();
     const auto injected = port == 0 ? InjectedInput(now) : Pad::InputCommandFile::Input{};
+    if (port == 0) trace.Drain(num, slot.queue.size(), slot.queue.empty() ? 1 : static_cast<int>(std::min<std::size_t>(num, slot.queue.size())));
     if (slot.queue.empty()) {
         data[0] = BuildData(slot, slot.state, slot.timestamp, now, injected, port);
         if (port == 0) trace.Record(now, false, data[0], slot, injected);
@@ -402,6 +416,7 @@ int Pad::Read(PadData* data, int num, int port) {
         data[count++] = BuildData(slot, entry.input, port == 0 ? std::max(entry.timestamp, injectedTimestamp) : entry.timestamp, now, injected, port);
         slot.queue.pop_front();
     }
+    if (port == 0) trace.Record(now, false, data[count - 1], slot, injected);
     return count;
 }
 
