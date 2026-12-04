@@ -2,6 +2,9 @@
 #include "prx/libScePad/include/PadAudioHapticQueue.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/InputCommandFile.hpp"
+#ifndef _WIN32
+#include "prx/libScePad/include/PadControl.hpp"
+#endif
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <chrono>
@@ -10,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 
@@ -106,6 +110,9 @@ namespace {
     }();
     std::exception_ptr failure;
     bool initialized = false;
+#ifndef _WIN32
+    std::unique_ptr<Pad::PadControl> control;
+#endif
     constexpr float kAngularVelocityDeadband = 0.017453292f;
 
     bool RefreshAudioHaptics(PadSlot& slot) {
@@ -238,6 +245,11 @@ void Pad::Initialize() {
             slots[i].lastReadAt = 0;
             slots[i].readInterval = 0;
         }
+#ifndef _WIN32
+        if (const auto* path = std::getenv("APS5_PAD_CONTROL"); path != nullptr && control == nullptr) {
+            control = std::make_unique<Pad::PadControl>(path);
+        }
+#endif
     }
     initialized = true;
 }
@@ -359,7 +371,12 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now) {
         return path ? std::filesystem::path(path) : std::filesystem::path{};
     }());
     static Pad::InputCommandFile::Input lastInjected;
-    const auto injected = commands.Poll(now);
+    auto injected = commands.Poll(now);
+#ifndef _WIN32
+    if (control) {
+        if (const auto controlled = control->OnRead(); controlled != Pad::InputCommandFile::Input{}) injected = controlled;
+    }
+#endif
     if (injected != lastInjected) {
         lastInjected = injected;
         slots[0].timestamp = now;
