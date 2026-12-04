@@ -100,6 +100,32 @@ int main() {
         Check(sticks.Poll(1400000) == Pad::InputCommandFile::Input{});
         write("APS5_PAD_TIMELINE 1 17 1\n0 100 8388608\n");
         Check(sticks.Poll(1500000) == Pad::InputCommandFile::Input{});
+        auto tilted = Pad::InputCommandFile::Input{};
+        tilted.hasTilt = true;
+        tilted.tilt = {128, 255};
+        write("18 0 200 tilt(128,255)\n");
+        Check(sticks.Poll(1600000) == tilted);
+        tilted.buttons = 16384;
+        tilted.hasSticks = true;
+        tilted.sticks = {128, 0, 128, 128};
+        tilted.tilt = {0, 128};
+        tilted.hasTouch = true;
+        tilted.touchX = 100;
+        tilted.touchY = 200;
+        tilted.touchId = 1;
+        tilted.touchActive = true;
+        write("19 16384 200 128 0 128 128 tilt(0,128) touch(100,200,1,1)\n");
+        Check(sticks.Poll(1700000) == tilted);
+        write("20 16384 200 128 0 128 128 touch(100,200,1,1) tilt(0,128)\n");
+        Check(sticks.Poll(1800000) == tilted);
+        const std::string badTilt[] = {"21 0 200 tilt(256,128)\n", "21 0 200 tilt(1)\n", "21 0 200 tilt(1,2,3)\n",
+                                       "21 0 200 tilt(1,2) tilt(3,4)\n", "21 0 200 spin(1,2)\n"};
+        std::uint64_t tiltClock = 2000000;
+        for (const auto& text : badTilt) {
+            write(text);
+            Check(sticks.Poll(tiltClock) == Pad::InputCommandFile::Input{});
+            tiltClock += 100000;
+        }
         std::filesystem::remove(path);
         std::cout << "Controller timeline runtime cases passed\n";
         return 0;

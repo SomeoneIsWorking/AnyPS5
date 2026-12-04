@@ -29,6 +29,9 @@ public:
         std::uint16_t touchY = 0;
         std::uint8_t touchId = 0;
         bool touchActive = false;
+        // Controller tilt like the sticks: 0..255, 128 level, the ends 45 degrees forward/back and left/right.
+        bool hasTilt = false;
+        std::array<std::uint8_t, 2> tilt{128, 128};
 
         bool operator==(const Input&) const = default;
     };
@@ -113,28 +116,39 @@ private:
         }
         fields.clear();
         fields.str(text);
-        std::string tokens[9];
+        std::string tokens[10];
         int count = 0;
-        while (count < 9 && fields >> tokens[count]) ++count;
+        while (count < 10 && fields >> tokens[count]) ++count;
+        if (fields >> tokens[0]) return {};
         Input input;
-        if (count == 4 || count == 8) {
-            std::string_view touch(tokens[--count]);
-            if (!touch.starts_with("touch(") || !touch.ends_with(')')) return {};
-            touch.remove_prefix(6);
-            touch.remove_suffix(1);
-            std::uint64_t coordinates[4]{};
-            for (int i = 0; i < 4; ++i) {
-                const auto comma = touch.find(',');
-                if ((i < 3) != (comma != std::string_view::npos)) return {};
-                if (!parseUnsigned(touch.substr(0, comma), coordinates[i])) return {};
-                if (i < 3) touch.remove_prefix(comma + 1);
+        // Optional trailing touch(x,y,id,active) and tilt(pitch,roll), each once, in either order.
+        while (count > 0 && tokens[count - 1].ends_with(')')) {
+            std::string_view group(tokens[--count]);
+            const bool touch = group.starts_with("touch(");
+            const bool tilt = group.starts_with("tilt(");
+            if ((!touch && !tilt) || (touch && input.hasTouch) || (tilt && input.hasTilt)) return {};
+            group.remove_prefix(touch ? 6 : 5);
+            group.remove_suffix(1);
+            const int arity = touch ? 4 : 2;
+            std::uint64_t values[4]{};
+            for (int i = 0; i < arity; ++i) {
+                const auto comma = group.find(',');
+                if ((i < arity - 1) != (comma != std::string_view::npos)) return {};
+                if (!parseUnsigned(group.substr(0, comma), values[i])) return {};
+                if (i < arity - 1) group.remove_prefix(comma + 1);
             }
-            if (coordinates[0] >= 1920 || coordinates[1] >= 943 || coordinates[2] > 127 || coordinates[3] > 1) return {};
-            input.hasTouch = true;
-            input.touchX = static_cast<std::uint16_t>(coordinates[0]);
-            input.touchY = static_cast<std::uint16_t>(coordinates[1]);
-            input.touchId = static_cast<std::uint8_t>(coordinates[2]);
-            input.touchActive = coordinates[3] != 0;
+            if (touch) {
+                if (values[0] >= 1920 || values[1] >= 943 || values[2] > 127 || values[3] > 1) return {};
+                input.hasTouch = true;
+                input.touchX = static_cast<std::uint16_t>(values[0]);
+                input.touchY = static_cast<std::uint16_t>(values[1]);
+                input.touchId = static_cast<std::uint8_t>(values[2]);
+                input.touchActive = values[3] != 0;
+            } else {
+                if (values[0] > 255 || values[1] > 255) return {};
+                input.hasTilt = true;
+                input.tilt = {static_cast<std::uint8_t>(values[0]), static_cast<std::uint8_t>(values[1])};
+            }
         }
         if (count != 3 && count != 7) return {};
         std::uint64_t values[7]{};

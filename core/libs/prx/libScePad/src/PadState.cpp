@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
@@ -17,6 +18,7 @@ namespace {
     constexpr std::uint64_t kLatchExpiry = 100000;
     constexpr std::uint64_t kLatchExpiryLimit = 500000;
     constexpr std::uint32_t kInterceptedButton = 0x80000000;
+    constexpr float kTiltTurnRate = 3.0f; // rad/s, about 170 degrees a second
     std::uint64_t injectedTimestamp = 0;
 
     struct QueuedInput {
@@ -30,6 +32,7 @@ namespace {
         PadOutputState output;
         std::deque<QueuedInput> queue;
         Quat orientation;
+        bool injectedTilt = false;
         std::uint64_t lastFuseTime = 0;
         float biasIntegral[3] = {0.0f, 0.0f, 0.0f};
         bool tiltCorrection = true;
@@ -49,6 +52,38 @@ namespace {
         std::uint64_t readInterval = 0;
         bool connected = false;
     };
+
+    // APS5_PAD_TRACE=1: once a second, what port 0 reported to the guest and through which call.
+    struct PadTrace {
+        bool enabled = std::getenv("APS5_PAD_TRACE") != nullptr;
+        std::uint64_t windowStart = 0;
+        unsigned reads = 0;
+        unsigned readStates = 0;
+        float peakGyro = 0.0f;
+
+        void Record(std::uint64_t now, bool viaReadState, const PadData& data, const PadSlot& slot,
+                    const Pad::InputCommandFile::Input& injected) {
+            if (!enabled) return;
+            ++(viaReadState ? readStates : reads);
+            peakGyro = std::max(peakGyro, std::sqrt(data.angular_velocity_x * data.angular_velocity_x +
+                                                    data.angular_velocity_y * data.angular_velocity_y +
+                                                    data.angular_velocity_z * data.angular_velocity_z));
+            if (windowStart == 0) windowStart = now;
+            if (now - windowStart < 1000000) return;
+            std::fprintf(stderr,
+                         "[pad] 1s: Read %u ReadState %u motion %d tilt %d(%u,%u) buttons 0x%x "
+                         "orient (%.3f %.3f %.3f %.3f) gyro (%.3f %.3f %.3f) peak %.2f rad/s accel (%.3f %.3f %.3f)\n",
+                         reads, readStates, slot.output.motionEnabled ? 1 : 0, injected.hasTilt ? 1 : 0,
+                         injected.tilt[0], injected.tilt[1], data.buttons, data.orientation_w,
+                         data.orientation_x, data.orientation_y, data.orientation_z,
+                         data.angular_velocity_x, data.angular_velocity_y, data.angular_velocity_z, peakGyro,
+                         data.acceleration_x, data.acceleration_y, data.acceleration_z);
+            windowStart = now;
+            reads = readStates = 0;
+            peakGyro = 0.0f;
+        }
+    };
+    PadTrace trace;
 
     std::mutex stateMutex;
     std::array<PadSlot, PAD_MAX_CONTROLLERS> slots = [] {
@@ -104,6 +139,49 @@ namespace {
         slot.orientation.y = q.y + q.w * hy - q.x * hz + q.z * hx;
         slot.orientation.z = q.z + q.w * hz + q.x * hy - q.y * hx;
         normalize(slot.orientation);
+    }
+
+    // Injected tilt: pitch about the pad's X axis (forward/back), then roll about its Z axis (left/right).
+    Quat tiltOrientation(const std::array<std::uint8_t, 2>& tilt) {
+        constexpr float kMaxAngle = 0.7853982f;
+        const auto angle = [](std::uint8_t value) { return std::clamp((static_cast<int>(value) - 128) / 127.0f, -1.0f, 1.0f) * kMaxAngle; };
+        const float pitch = angle(tilt[0]) * 0.5f;
+        const float roll = angle(tilt[1]) * 0.5f;
+        const Quat qx{std::cos(pitch), std::sin(pitch), 0.0f, 0.0f};
+        const Quat qz{std::cos(roll), 0.0f, 0.0f, std::sin(roll)};
+        return Quat{qz.w * qx.w, qz.w * qx.x, qz.z * qx.x, qz.z * qx.w};
+    }
+
+    // What the accelerometer reads at rest in that orientation: world up (+Y) in the pad's frame.
+    std::array<float, 3> gravityIn(const Quat& q) {
+        constexpr float g = 9.80665f;
+        return {g * 2.0f * (q.x * q.y + q.w * q.z),
+                g * (q.w * q.w - q.x * q.x + q.y * q.y - q.z * q.z),
+                g * 2.0f * (q.y * q.z - q.w * q.x)};
+    }
+
+    // Body-frame angular velocity that turns `from` into `to` over dt seconds.
+    std::array<float, 3> angularVelocity(const Quat& from, const Quat& to, float dt) {
+        const Quat d{from.w * to.w + from.x * to.x + from.y * to.y + from.z * to.z,
+                     from.w * to.x - from.x * to.w - from.y * to.z + from.z * to.y,
+                     from.w * to.y + from.x * to.z - from.y * to.w - from.z * to.x,
+                     from.w * to.z - from.x * to.y + from.y * to.x - from.z * to.w};
+        const float sign = d.w < 0.0f ? -1.0f : 1.0f;
+        return {2.0f * sign * d.x / dt, 2.0f * sign * d.y / dt, 2.0f * sign * d.z / dt};
+    }
+
+    // At most `maxAngle` radians of the way from `from` to `to`, as a hand turns the pad.
+    Quat turnToward(const Quat& from, const Quat& to, float maxAngle) {
+        float dot = from.w * to.w + from.x * to.x + from.y * to.y + from.z * to.z;
+        const float sign = dot < 0.0f ? -1.0f : 1.0f;
+        dot = std::min(std::abs(dot), 1.0f);
+        const float angle = 2.0f * std::acos(dot);
+        if (angle <= maxAngle || angle < 1e-6f) return to;
+        const float half = angle * 0.5f;
+        const float t = maxAngle / angle;
+        const float a = std::sin((1.0f - t) * half) / std::sin(half);
+        const float b = sign * std::sin(t * half) / std::sin(half);
+        return Quat{a * from.w + b * to.w, a * from.x + b * to.x, a * from.y + b * to.y, a * from.z + b * to.z};
     }
 
     void encodeZones(std::uint8_t* dst, std::uint8_t mode, const std::uint8_t* strengths, int count, std::uint8_t frequency) {
@@ -181,7 +259,19 @@ PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t chang
             if (axis < kAngularVelocityDeadband && axis > -kAngularVelocityDeadband) axis = 0.0f;
         }
     }
-    if (live) {
+    // An injected tilt turns the pad toward it, and back to level once released.
+    const bool tilted = !intercepted && slot.output.motionEnabled && (injected.hasTilt || slot.injectedTilt);
+    std::array<float, 3> tiltAccel = rest;
+    if (tilted) {
+        float dt = slot.lastFuseTime != 0 && now > slot.lastFuseTime ? static_cast<float>(now - slot.lastFuseTime) * 1e-6f : 0.0f;
+        dt = std::min(dt, 0.1f);
+        const Quat target = injected.hasTilt ? tiltOrientation(injected.tilt) : Quat{};
+        const Quat next = turnToward(slot.orientation, target, kTiltTurnRate * dt);
+        gyro = dt > 0.0f ? angularVelocity(slot.orientation, next, dt) : std::array<float, 3>{0.0f, 0.0f, 0.0f};
+        slot.orientation = next;
+        tiltAccel = gravityIn(next);
+        slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
+    } else if (live) {
         float dt = slot.lastFuseTime != 0 && now > slot.lastFuseTime ? static_cast<float>(now - slot.lastFuseTime) * 1e-6f : 0.0f;
         dt = std::min(dt, 0.1f);
         fuse(slot, dt, accel, gyro);
@@ -189,15 +279,18 @@ PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t chang
         slot.orientation = Quat{};
         slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
     }
+    const bool level = slot.orientation.x == 0.0f && slot.orientation.y == 0.0f && slot.orientation.z == 0.0f;
+    slot.injectedTilt = tilted && (injected.hasTilt || !level);
     slot.lastFuseTime = now;
     data.orientation_x = slot.orientation.x;
     data.orientation_y = slot.orientation.y;
     data.orientation_z = slot.orientation.z;
     data.orientation_w = slot.orientation.w;
     constexpr float kGravity = 9.80665f;
-    data.acceleration_x = accel[0] / kGravity;
-    data.acceleration_y = accel[1] / kGravity;
-    data.acceleration_z = accel[2] / kGravity;
+    const std::array<float, 3>& reported = tilted ? tiltAccel : accel;
+    data.acceleration_x = reported[0] / kGravity;
+    data.acceleration_y = reported[1] / kGravity;
+    data.acceleration_z = reported[2] / kGravity;
     data.angular_velocity_x = gyro[0];
     data.angular_velocity_y = gyro[1];
     data.angular_velocity_z = gyro[2];
@@ -276,6 +369,7 @@ PadData Pad::ReadState(int port) {
     const auto injected = port == 0 ? InjectedInput(now) : Pad::InputCommandFile::Input{};
     auto& slot = slots[port];
     PadData data = BuildData(slot, slot.state, slot.timestamp, now, injected, port);
+    if (port == 0) trace.Record(now, true, data, slot, injected);
     if (slot.pressedSinceRead != 0 && now - slot.pressedAt <= LatchExpiry(slot)) {
         data.buttons |= slot.pressedSinceRead;
         if (slot.pressedSinceRead & 0x100u) data.analog_buttons_l2 = std::max(data.analog_buttons_l2, slot.pressedAnalogL2);
@@ -299,6 +393,7 @@ int Pad::Read(PadData* data, int num, int port) {
     const auto injected = port == 0 ? InjectedInput(now) : Pad::InputCommandFile::Input{};
     if (slot.queue.empty()) {
         data[0] = BuildData(slot, slot.state, slot.timestamp, now, injected, port);
+        if (port == 0) trace.Record(now, false, data[0], slot, injected);
         return 1;
     }
     int count = 0;
