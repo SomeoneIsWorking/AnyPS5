@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <limits>
 #include <sstream>
 #include <filesystem>
@@ -63,6 +64,72 @@ public:
 
     std::uint32_t Buttons(std::uint64_t now) { return Poll(now).buttons; }
 
+    // One command line: `<id> <buttons> <count> [<lx> <ly> <rx> <ry>] [touch(x,y,id,active)] [tilt(pitch,roll)]`.
+    // The command file holds the input `count` milliseconds; PadControl holds it for `count` guest reads.
+    struct Line {
+        std::uint64_t id = 0;
+        std::uint64_t count = 0;
+        Input input;
+    };
+
+    static std::optional<Line> ParseLine(const std::string& text) {
+        if (text.find('-') != std::string::npos) return std::nullopt;
+        std::istringstream fields(text);
+        std::string tokens[10];
+        int count = 0;
+        while (count < 10 && fields >> tokens[count]) ++count;
+        if (std::string extra; fields >> extra) return std::nullopt;
+        Input input;
+        // Optional trailing touch(x,y,id,active) and tilt(pitch,roll), each once, in either order.
+        while (count > 0 && tokens[count - 1].ends_with(')')) {
+            std::string_view group(tokens[--count]);
+            const bool touch = group.starts_with("touch(");
+            const bool tilt = group.starts_with("tilt(");
+            if ((!touch && !tilt) || (touch && input.hasTouch) || (tilt && input.hasTilt)) return std::nullopt;
+            group.remove_prefix(touch ? 6 : 5);
+            group.remove_suffix(1);
+            const int arity = touch ? 4 : 2;
+            std::uint64_t values[4]{};
+            for (int i = 0; i < arity; ++i) {
+                const auto comma = group.find(',');
+                if ((i < arity - 1) != (comma != std::string_view::npos)) return std::nullopt;
+                if (!parseUnsigned(group.substr(0, comma), values[i])) return std::nullopt;
+                if (i < arity - 1) group.remove_prefix(comma + 1);
+            }
+            if (touch) {
+                if (values[0] >= 1920 || values[1] >= 943 || values[2] > 127 || values[3] > 1) return std::nullopt;
+                input.hasTouch = true;
+                input.touchX = static_cast<std::uint16_t>(values[0]);
+                input.touchY = static_cast<std::uint16_t>(values[1]);
+                input.touchId = static_cast<std::uint8_t>(values[2]);
+                input.touchActive = values[3] != 0;
+            } else {
+                if (values[0] > 255 || values[1] > 255) return std::nullopt;
+                input.hasTilt = true;
+                input.tilt = {static_cast<std::uint8_t>(values[0]), static_cast<std::uint8_t>(values[1])};
+            }
+        }
+        if (count != 3 && count != 7) return std::nullopt;
+        std::uint64_t values[7]{};
+        for (int i = 0; i < count; ++i) {
+            if (!parseUnsigned(tokens[i], values[i])) return std::nullopt;
+        }
+        if (values[0] == 0 || (values[1] & ~(0x10fffeull | TouchLeftBit | TouchRightBit)) != 0 || values[2] == 0 || values[2] > 5000) return std::nullopt;
+        Line command;
+        command.id = values[0];
+        command.count = values[2];
+        input.buttons = static_cast<std::uint32_t>(values[1] & 0x10fffeull);
+        input.touchLeft = (values[1] & TouchLeftBit) != 0;
+        input.touchRight = (values[1] & TouchRightBit) != 0;
+        for (int i = 3; i < count; ++i) {
+            if (values[i] > 255) return std::nullopt;
+            input.sticks[i - 3] = static_cast<std::uint8_t>(values[i]);
+        }
+        input.hasSticks = count == 7;
+        command.input = input;
+        return command;
+    }
+
 private:
     struct Event {
         std::uint64_t start = 0;
@@ -114,59 +181,11 @@ private:
             if (file.peek() != std::char_traits<char>::eof()) return {};
             return command;
         }
-        fields.clear();
-        fields.str(text);
-        std::string tokens[10];
-        int count = 0;
-        while (count < 10 && fields >> tokens[count]) ++count;
-        if (fields >> tokens[0]) return {};
-        Input input;
-        // Optional trailing touch(x,y,id,active) and tilt(pitch,roll), each once, in either order.
-        while (count > 0 && tokens[count - 1].ends_with(')')) {
-            std::string_view group(tokens[--count]);
-            const bool touch = group.starts_with("touch(");
-            const bool tilt = group.starts_with("tilt(");
-            if ((!touch && !tilt) || (touch && input.hasTouch) || (tilt && input.hasTilt)) return {};
-            group.remove_prefix(touch ? 6 : 5);
-            group.remove_suffix(1);
-            const int arity = touch ? 4 : 2;
-            std::uint64_t values[4]{};
-            for (int i = 0; i < arity; ++i) {
-                const auto comma = group.find(',');
-                if ((i < arity - 1) != (comma != std::string_view::npos)) return {};
-                if (!parseUnsigned(group.substr(0, comma), values[i])) return {};
-                if (i < arity - 1) group.remove_prefix(comma + 1);
-            }
-            if (touch) {
-                if (values[0] >= 1920 || values[1] >= 943 || values[2] > 127 || values[3] > 1) return {};
-                input.hasTouch = true;
-                input.touchX = static_cast<std::uint16_t>(values[0]);
-                input.touchY = static_cast<std::uint16_t>(values[1]);
-                input.touchId = static_cast<std::uint8_t>(values[2]);
-                input.touchActive = values[3] != 0;
-            } else {
-                if (values[0] > 255 || values[1] > 255) return {};
-                input.hasTilt = true;
-                input.tilt = {static_cast<std::uint8_t>(values[0]), static_cast<std::uint8_t>(values[1])};
-            }
-        }
-        if (count != 3 && count != 7) return {};
-        std::uint64_t values[7]{};
-        for (int i = 0; i < count; ++i) {
-            if (!parseUnsigned(tokens[i], values[i])) return {};
-        }
-        if (values[0] == 0 || (values[1] & ~(0x10fffeull | TouchLeftBit | TouchRightBit)) != 0 || values[2] == 0 || values[2] > 5000) return {};
+        const auto parsed = ParseLine(text);
+        if (!parsed) return {};
         Command command;
-        command.sequence = values[0];
-        input.buttons = static_cast<std::uint32_t>(values[1] & 0x10fffeull);
-        input.touchLeft = (values[1] & TouchLeftBit) != 0;
-        input.touchRight = (values[1] & TouchRightBit) != 0;
-        for (int i = 3; i < count; ++i) {
-            if (values[i] > 255) return {};
-            input.sticks[i - 3] = static_cast<std::uint8_t>(values[i]);
-        }
-        input.hasSticks = count == 7;
-        command.events.push_back({0, values[2] * 1000, input});
+        command.sequence = parsed->id;
+        command.events.push_back({0, parsed->count * 1000, parsed->input});
         return command;
     }
 
