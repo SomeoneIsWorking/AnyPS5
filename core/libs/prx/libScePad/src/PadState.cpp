@@ -1,5 +1,6 @@
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libScePad/include/PadAudioHapticQueue.hpp"
+#include "prx/libScePad/include/PadRumbleEnvelope.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/InputCommandFile.hpp"
 #ifndef _WIN32
@@ -84,6 +85,7 @@ namespace {
         std::chrono::steady_clock::time_point audioHapticEnd{};
         std::array<std::uint8_t, 2> audioHapticRumble{};
         PadAudioHapticQueue legacyHaptics;
+        PadRumbleEnvelope audioHapticEnvelope;
         std::uint64_t timestamp = 0;
         std::uint32_t pressedSinceRead = 0;
         std::uint8_t pressedAnalogL2 = 0;
@@ -125,12 +127,16 @@ namespace {
             if (now - windowStart < 1000000) return;
             std::fprintf(stderr,
                          "[pad] 1s: Read %u (asked up to %d, %u states returned, queue up to %zu) ReadState %u motion %d tilt %d(%u,%u) buttons 0x%x "
-                         "orient (%.3f %.3f %.3f %.3f) gyro (%.3f %.3f %.3f) peak %.2f rad/s accel (%.3f %.3f %.3f)\n",
+                         "orient (%.3f %.3f %.3f %.3f) gyro (%.3f %.3f %.3f) peak %.2f rad/s accel (%.3f %.3f %.3f) "
+                         "rumble %u/%u audio %u/%u triggers mode %u/%u fallback %u/%u\n",
                          reads, maxAsked, returned, maxQueued, readStates, slot.output.motionEnabled ? 1 : 0, injected.hasTilt ? 1 : 0,
                          injected.tilt[0], injected.tilt[1], data.buttons, data.orientation_w,
                          data.orientation_x, data.orientation_y, data.orientation_z,
                          data.angular_velocity_x, data.angular_velocity_y, data.angular_velocity_z, peakGyro,
-                         data.acceleration_x, data.acceleration_y, data.acceleration_z);
+                         data.acceleration_x, data.acceleration_y, data.acceleration_z,
+                         slot.output.vibrationLarge, slot.output.vibrationSmall, slot.output.audioVibrationLarge,
+                         slot.output.audioVibrationSmall, slot.triggerEffect[0].mode, slot.triggerEffect[1].mode,
+                         slot.output.trigger[0].fallback, slot.output.trigger[1].fallback);
             windowStart = now;
             reads = readStates = 0;
             peakGyro = 0.0f;
@@ -157,8 +163,10 @@ namespace {
     bool RefreshAudioHaptics(PadSlot& slot) {
         if (std::chrono::steady_clock::now() >= slot.audioHapticEnd) slot.audioHapticRumble = {};
         const auto legacy = slot.legacyHaptics.Read(sceKernelGetProcessTime());
-        const auto large = std::max(slot.audioHapticRumble[0], legacy[0]);
-        const auto small = std::max(slot.audioHapticRumble[1], legacy[1]);
+        const auto rumble = slot.audioHapticEnvelope.Apply(std::chrono::steady_clock::now(),
+            {std::max(slot.audioHapticRumble[0], legacy[0]), std::max(slot.audioHapticRumble[1], legacy[1])});
+        const auto large = rumble[0];
+        const auto small = rumble[1];
         if (slot.output.audioVibrationLarge == large && slot.output.audioVibrationSmall == small) return false;
         slot.output.audioVibrationLarge = large;
         slot.output.audioVibrationSmall = small;
@@ -527,12 +535,12 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command) 
     PadTriggerRequest req;
     req.mode = mode;
     req.effect[0] = 0x05;
+    // Only vibration effects (3, 6) fall back to trigger rumble; resistance has no rumble equivalent.
     switch (mode) {
         case 1: {
             std::uint8_t strengths[10] = {};
             if (p[0] <= 9 && p[1] >= 1 && p[1] <= 8) for (int i = p[0]; i < 10; ++i) strengths[i] = p[1];
             encodeZones(req.effect, 0x21, strengths, 10, 0);
-            req.fallback = scaleStrength(p[1]);
             break;
         }
         case 2: {
@@ -543,7 +551,6 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command) 
                 req.effect[2] = static_cast<std::uint8_t>(zones >> 8);
                 req.effect[3] = static_cast<std::uint8_t>(p[2] - 1);
             }
-            req.fallback = scaleStrength(p[2]);
             break;
         }
         case 3: {
@@ -555,7 +562,6 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command) 
         }
         case 4:
             encodeZones(req.effect, 0x21, p, 10, 0);
-            req.fallback = scaleStrength(maxOf(p, 10));
             break;
         case 5: {
             std::uint8_t strengths[10] = {};
@@ -565,7 +571,6 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command) 
                     strengths[i] = i <= p[1] ? static_cast<std::uint8_t>(std::lround(p[2] + (p[3] - p[2]) * (i - p[0]) / static_cast<double>(dist))) : p[3];
             }
             encodeZones(req.effect, 0x21, strengths, 10, 0);
-            req.fallback = scaleStrength(std::max(p[2], p[3]));
             break;
         }
         case 6:

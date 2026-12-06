@@ -599,10 +599,10 @@ static void CheckTriggerEffect(int user, int handle) {
     command(0, 2, {2, 5, 8});
     command(1, 1, {7, 3, 0});
     param[0] = 0x1;
-    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, true, 2, weapon, 255) && TriggerIs(1, false, 0, {}, 0));
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, true, 2, weapon, 0) && TriggerIs(1, false, 0, {}, 0));
     command(0, 0, {0, 0, 0});
     param[0] = 0x2;
-    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, true, 2, weapon, 255) && TriggerIs(1, true, 1, feedback, 96));
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, true, 2, weapon, 0) && TriggerIs(1, true, 1, feedback, 0));
     const auto effectState = [&](std::uint8_t l2, std::uint8_t r2) {
         PadInputState input;
         input.analogButtonsL2 = l2;
@@ -810,14 +810,20 @@ int main() {
         Pad::SetVibration(12, 34);
         PadSubmitAudioHaptics_nid_postfix(100, 150);
         Require(PadFetchOutput_nid_postfix(&sequence, &snapshot));
-        Require(snapshot.audioVibrationLarge == 100 && snapshot.audioVibrationSmall == 150);
+        // Audio haptics reach the rumble motors at half strength (PadRumbleEnvelope).
+        Require(snapshot.audioVibrationLarge == 50 && snapshot.audioVibrationSmall == 75);
         Require(snapshot.vibrationLarge == 12 && snapshot.vibrationSmall == 34);
         PadQueueLegacyAudioHaptics_nid_postfix(1, 0, ~std::uint64_t{0}, 200, 20);
         Require(PadFetchOutput_nid_postfix(&sequence, &snapshot));
-        Require(snapshot.audioVibrationLarge == 200 && snapshot.audioVibrationSmall == 150);
-        PadClearLegacyAudioHaptics_nid_postfix(1);
+        Require(snapshot.audioVibrationLarge >= 99 && snapshot.audioVibrationLarge <= 100 && snapshot.audioVibrationSmall == 75);
+        // A steady haptic level fades from the motors.
+        for (int step = 0; step < 15; ++step) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(70));
+            PadSubmitAudioHaptics_nid_postfix(100, 150);
+        }
         Require(PadFetchOutput_nid_postfix(&sequence, &snapshot));
-        Require(snapshot.audioVibrationLarge == 100 && snapshot.audioVibrationSmall == 150);
+        Require(snapshot.audioVibrationLarge <= 10 && snapshot.audioVibrationSmall <= 10);
+        PadClearLegacyAudioHaptics_nid_postfix(1);
         Require(snapshot.vibrationLarge == 12 && snapshot.vibrationSmall == 34);
         PadSubmitAudioHaptics_nid_postfix(0, 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
