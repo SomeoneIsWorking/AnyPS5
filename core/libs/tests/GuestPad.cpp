@@ -603,6 +603,25 @@ static void CheckTriggerEffect(int user, int handle) {
     command(0, 0, {0, 0, 0});
     param[0] = 0x2;
     Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, true, 2, weapon, 255) && TriggerIs(1, true, 1, feedback, 96));
+    const auto effectState = [&](std::uint8_t l2, std::uint8_t r2) {
+        PadInputState input;
+        input.analogButtonsL2 = l2;
+        input.analogButtonsR2 = r2;
+        PadPublishInput_nid_postfix(input);
+        Pad::ReadState();
+        PadTriggerEffectStateInformation info{};
+        Require(scePadGetTriggerEffectState(handle, &info) == PAD_OK);
+        return std::pair{info.state[0], info.state[1]};
+    };
+    Require(effectState(0, 0) == std::pair{3, 1});
+    Require(effectState(60, 200) == std::pair{4, 2});
+    Require(effectState(255, 255) == std::pair{5, 2});
+    command(1, 6, {3, 0, 8});
+    param[0] = 0x2;
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
+    Require(effectState(0, 0) == std::pair{3, 6});
+    Require(effectState(0, 30) == std::pair{3, 7});
+    Require(effectState(0, 255) == std::pair{3, 6});
     command(1, 0, {0, 0, 0});
     param[0] = 0x3;
     Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 0, off, 0) && TriggerIs(1, false, 0, off, 0));

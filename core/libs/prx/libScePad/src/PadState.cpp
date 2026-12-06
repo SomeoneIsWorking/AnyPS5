@@ -25,6 +25,43 @@ namespace {
     constexpr float kTiltTurnRate = 3.0f; // rad/s, about 170 degrees a second
     std::uint64_t injectedTimestamp = 0;
 
+    // The game's last scePadSetTriggerEffect command per trigger, which its state follows.
+    struct TriggerEffectCommand {
+        std::uint32_t mode = 0;
+        std::array<std::uint8_t, 11> data{};
+    };
+
+    // scePadGetTriggerEffectState values.
+    enum TriggerEffectState : std::int32_t {
+        kFeedbackNoForce = 1,
+        kFeedbackIsPushing = 2,
+        kWeaponNotPressed = 3,
+        kWeaponAlmostPressed = 4,
+        kWeaponFullyPressed = 5,
+        kVibrationNotFiring = 6,
+        kVibrationIsFiring = 7,
+    };
+    // Travel below which a trigger counts as released (analog rest noise).
+    constexpr int kTriggerPressedMin = 8;
+
+    // What a DualSense reports for the effect at this travel: 0..255 maps to the effect's positions 0..9.
+    std::int32_t EffectState(const TriggerEffectCommand& command, int travel) {
+        const int pos = travel * 10 / 256;
+        const bool pressed = travel >= kTriggerPressedMin;
+        const auto& d = command.data;
+        switch (command.mode) {
+            case 1: return pressed && d[1] != 0 && pos >= d[0] ? kFeedbackIsPushing : kFeedbackNoForce;
+            case 2:
+                if (pos >= d[1]) return kWeaponFullyPressed;
+                return pos >= d[0] ? kWeaponAlmostPressed : kWeaponNotPressed;
+            case 3: return pressed && d[1] != 0 && d[2] != 0 && pos >= d[0] ? kVibrationIsFiring : kVibrationNotFiring;
+            case 4: return pressed && d[pos] != 0 ? kFeedbackIsPushing : kFeedbackNoForce;
+            case 5: return pressed && pos >= d[0] ? kFeedbackIsPushing : kFeedbackNoForce;
+            case 6: return pressed && d[0] != 0 && d[1 + pos] != 0 ? kVibrationIsFiring : kVibrationNotFiring;
+            default: return 0;
+        }
+    }
+
     struct QueuedInput {
         PadInputState input;
         std::uint64_t timestamp = 0;
@@ -55,6 +92,8 @@ namespace {
         std::uint64_t lastReadAt = 0;
         std::uint64_t readInterval = 0;
         bool connected = false;
+        std::array<TriggerEffectCommand, 2> triggerEffect{};
+        std::array<std::uint8_t, 2> triggerTravel{};
     };
 
     // APS5_PAD_TRACE=1: once a second, what port 0 reported to the guest and through which call.
@@ -274,6 +313,7 @@ PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t chang
     };
     data.analog_buttons_l2 = trigger(state.analogButtonsL2, 0x100);
     data.analog_buttons_r2 = trigger(state.analogButtonsR2, 0x200);
+    slot.triggerTravel = {data.analog_buttons_l2, data.analog_buttons_r2};
 
     const bool live = state.hasMotion && slot.output.motionEnabled;
     const std::array<float, 3> rest{0.0f, 9.80665f, 0.0f};
@@ -537,10 +577,20 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command) 
     req.valid = req.effect[0] != 0x05;
     if (!req.valid) req.fallback = 0;
     std::lock_guard lock(stateMutex);
+    auto& effect = slots[port].triggerEffect[trigger];
+    effect.mode = mode;
+    std::memcpy(effect.data.data(), p, effect.data.size());
     auto& output = slots[port].output;
     output.trigger[trigger] = req;
     output.triggerTouched = true;
     ++output.sequence;
+}
+
+void Pad::GetTriggerEffectState(int port, std::int32_t* state) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS || state == nullptr) return;
+    std::lock_guard lock(stateMutex);
+    const auto& slot = slots[port];
+    for (int trigger = 0; trigger < 2; ++trigger) state[trigger] = EffectState(slot.triggerEffect[trigger], slot.triggerTravel[trigger]);
 }
 
 void Pad::SetTriggerCommand(int trigger, const std::uint8_t* command) {

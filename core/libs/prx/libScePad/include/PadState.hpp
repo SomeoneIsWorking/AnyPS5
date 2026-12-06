@@ -67,6 +67,8 @@ void SetLightBar(int port, bool valid, std::uint8_t r, std::uint8_t g, std::uint
 void SetLightBar(bool valid, std::uint8_t r, std::uint8_t g, std::uint8_t b);
 void SetTriggerCommand(int port, int trigger, const std::uint8_t* command);
 void SetTriggerCommand(int trigger, const std::uint8_t* command);
+// scePadGetTriggerEffectState: each trigger's last effect against the travel the game last read.
+void GetTriggerEffectState(int port, std::int32_t* state);
 void ResetOrientation(int port = 0);
 void SetMotionEnabled(int port, bool enabled);
 void SetMotionEnabled(bool enabled);

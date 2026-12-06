@@ -230,6 +230,7 @@ int APS5_VABI scePadGetTriggerEffectState(int handle, PadTriggerEffectStateInfor
  if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (info == nullptr) return PAD_ERROR_INVALID_ARG;
  std::memset(info, 0, sizeof(*info));
+ if (!SpecialHandle(handle)) Pad::GetTriggerEffectState(PortOf(handle), info->state);
  return PAD_OK;
 }
 
